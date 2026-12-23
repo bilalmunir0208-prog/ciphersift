@@ -1,0 +1,90 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme='cyber-dark'] {
+  --vyra-bg: #06090e;
+  --vyra-sidebar: #090e15;
+  --vyra-card: #0d141c;
+  --vyra-card-hover: #121c27;
+  --vyra-border: #1b2634;
+  --vyra-text: #ffffff;
+  --vyra-muted: #94a3b8;
+}
+
+[data-theme='obsidian-contrast'] {
+  --vyra-bg: #030508;
+  --vyra-sidebar: #070b11;
+  --vyra-card: #0b1118;
+  --vyra-card-hover: #111a24;
+  --vyra-border: #223042;
+  --vyra-text: #ffffff;
+  --vyra-muted: #a8b7c9;
+}
+
+[data-theme='crimson-slate'] {
+  --vyra-bg: #070c12;
+  --vyra-sidebar: #0b121b;
+  --vyra-card: #101924;
+  --vyra-card-hover: #162231;
+  --vyra-border: #1f3042;
+  --vyra-text: #ffffff;
+  --vyra-muted: #9eb3c7;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--vyra-bg);
+    color: var(--vyra-text);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * {
+    border-color: var(--vyra-border);
+  }
+}
+
+/* Refined Parrot obsidian scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--vyra-bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e2b3a;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2b3d52;
+}
+
+.vyra-grid-bg {
+  background-image:
+    radial-gradient(circle at 85% 20%, rgba(20, 184, 166, 0.14), transparent 45%),
+    radial-gradient(rgba(45, 212, 191, 0.11) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px;
+}
+
+@keyframes typewriter-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-cursor-blink {
+  animation: typewriter-blink 1s step-end infinite;
+}

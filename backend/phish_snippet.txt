@@ -1,0 +1,151 @@
+1041:         except HTTPException:
+1042:             continue
+1043: 
+1044:     if malformed_urls:
+1045:         add_indicator(
+1046:             "PHISH_MALFORMED_URL",
+1047:             "Malformed URL Structure",
+1048:             "high",
+1049:             16,
+1050:             f"Detected malformed URL missing '//' (normalized for analysis): {', '.join(malformed_urls[:3])}.",
+1051:         )
+1052:         recommendations.append("Treat malformed links missing '//' (such as 'http:example.xyz/auth') as obfuscated phishing lures.")
+1053: 
+1054:     if flagged_tlds:
+1055:         unique_tlds = list(dict.fromkeys(flagged_tlds))[:4]
+1056:         add_indicator(
+1057:             "PHISH_SUSPICIOUS_TLD",
+1058:             "Suspicious Top-Level Domain",
+1059:             "medium",
+1060:             16,
+1061:             f"Link uses high-abuse TLD(s): {', '.join(unique_tlds)}.",
+1062:         )
+1063:         recommendations.append("Exercise extreme caution with login or verification links hosted on .xyz, .top, .zip, or .click domains.")
+1064: 
+1065:     if url_keywords_found:
+1066:         kw_sorted = sorted(url_keywords_found)
+1067:         kw_high = len(kw_sorted) >= 2
+1068:         add_indicator(
+1069:             "PHISH_KEYWORDS",
+1070:             "Phishing Keywords in URL",
+1071:             "high" if kw_high else "medium",
+1072:             18 if kw_high else 10,
+1073:             f"Detected sensitive phishing keyword(s) in URL: {', '.join(kw_sorted[:6])}.",
+1074:         )
+1075:         recommendations.append("Verify the root domain carefully before entering credentials on links containing login, verify, auth, secure, or account keywords.")
+1076: 
+1077:     if max_url_risk >= 40:
+1078:         url_weight = 24 if max_url_risk >= 60 else 14
+1079:         add_indicator(
+1080:             "PHISH_RISKY_URL",
+1081:             "Suspicious Embedded Link",
+1082:             "high" if max_url_risk >= 60 else "medium",
+1083:             url_weight,
+1084:             f"Associated URL scored {max_url_risk}/100 in structural security checks.",
+1085:         )
+1086:         recommendations.append("Do not click the embedded link; inspect the domain or open the official site manually.")
+1087: 
+1088:     # 5. Homoglyph / lookalike brand & exact brand impersonation check
+1089:     homoglyph_hits = list(url_homoglyphs)
+1090:     for hit in _detect_homoglyph_brands(combined_text):
+1091:         if hit not in homoglyph_hits:
+1092:             homoglyph_hits.append(hit)
+1093: 
+1094:     if homoglyph_hits:
+1095:         pairs = ", ".join(f"'{h['token']}' → '{h['brand']}'" for h in homoglyph_hits[:4])
+1096:         add_indicator(
+1097:             "PHISH_HOMOGLYPH_BRAND",
+1098:             "Lookalike / Homoglyph Brand Impersonation",
+1099:             "critical",
+1100:             28,
+1101:             f"Detected lookalike or homoglyph brand name(s): {pairs}.",
+1102:         )
+1103:         recommendations.append("Double-check every character of the domain name for lookalike substitutions (e.g., 0→o, 1→l, rn→m).")
+1104: 
+1105:     mentioned_brands = _match_brands_in_text(lower_text)
+1106:     if mentioned_brands:
+1107:         mismatched = False
+1108:         for ua in url_analyses:
+1109:             reg = ua["registered_domain"]
+1110:             for brand in mentioned_brands:
+1111:                 if reg and reg not in BRAND_DOMAINS[brand]:
+1112:                     mismatched = True
+1113:         if mismatched:
+1114:             add_indicator(
+1115:                 "PHISH_BRAND_MISMATCH",
+1116:                 "Brand Impersonation with Mismatched Domain",
+1117:                 "critical",
+1118:                 26,
+1119:                 f"Message references {', '.join(mentioned_brands)} while linking to an unrelated domain.",
+1120:             )
+1121:             recommendations.append(f"Official {', '.join(mentioned_brands)} messages link only to verified company domains.")
+1122:         elif urgency_hits or cred_hits:
+1123:             add_indicator(
+1124:                 "PHISH_BRAND_IMPERSONATION",
+1125:                 "Targeted Brand Impersonation",
+1126:                 "medium",
+1127:                 12,
+1128:                 f"References well-known brand(s) ({', '.join(mentioned_brands)}) alongside urgency or credential prompts.",
+1129:             )
+1130: 
+1131:     # 6. Pressure formatting (excessive ALL-CAPS or exclamation marks)
+1132:     caps_words = re.findall(r"\b[A-Z]{4,}\b", text)
+1133:     if len(caps_words) >= 4 or text.count("!") >= 4:
+1134:         add_indicator(
+1135:             "PHISH_PRESSURE_STYLE",
+1136:             "High-Pressure Formatting",
+1137:             "low",
+1138:             6,
+1139:             "Excessive capitalization or exclamation marks often accompany social engineering lures.",
+1140:         )
+1141: 
+1142:     final_score = max(0, min(100, risk_score))
+1143:     verdict = classify_risk(final_score)
+1144: 
+1145:     if not indicators:
+1146:         indicators.append(
+1147:             {
+1148:                 "id": "PHISH_CLEAN",
+1149:                 "name": "Heuristic Screening Passed",
+1150:                 "status": "PASS",
+1151:                 "severity": "info",
+1152:                 "weight": 0,
+1153:                 "detail": "No urgency, credential harvesting, or brand impersonation triggers matched.",
+1154:             }
+1155:         )
+1156:         recommendations.append("No phishing indicators detected by local heuristics; remain cautious with unexpected senders.")
+1157: 
+1158:     summary = (
+1159:         f"{len([i for i in indicators if i['status'] != 'PASS'])} phishing indicator(s) triggered "
+1160:         f"(risk score {final_score}/100 — {verdict})."
+1161:     )
+1162:     preview = (text[:90] + "...") if len(text) > 90 else (text or opt_url)
+1163: 
+1164:     record = database.insert_scan_record(
+1165:         user_id=user["id"] if user else None,
+1166:         tool_name="phishing_detector",
+1167:         target_summary=f"Message: {preview}",
+1168:         risk_score=final_score,
+1169:         verdict=verdict,
+1170:         details={
+1171:             "summary": summary,
+1172:             "extracted_urls": url_analyses,
+1173:             "indicators": indicators,
+1174:             "recommendations": list(dict.fromkeys(recommendations)),
+1175:         },
+1176:     )
+1177: 
+1178:     return {
+1179:         "id": record["id"],
+1180:         "tool_name": record["tool_name"],
+1181:         "created_at": record["created_at"],
+1182:         "risk_score": final_score,
+1183:         "verdict": verdict,
+1184:         "summary": summary,
+1185:         "extracted_urls": url_analyses,
+1186:         "indicators": indicators,
+1187:         "recommendations": list(dict.fromkeys(recommendations)),
+1188:     }
+1189: 
+1190: 
+
