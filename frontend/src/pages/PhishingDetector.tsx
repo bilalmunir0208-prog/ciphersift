@@ -81,6 +81,10 @@ function mapBackendPhishingToResult(
       ind.id === 'PHISH_HOMOGLYPH_BRAND' ||
       ind.id === 'PHISH_MALFORMED_URL' ||
       ind.id === 'PHISH_SUSPICIOUS_TLD' ||
+      ind.id === 'PHISH_URL_TYPOSQUAT' ||
+      ind.id === 'PHISH_URL_MIXED_SCRIPT' ||
+      ind.id === 'PHISH_URL_IDN_SPOOF' ||
+      ind.id === 'PHISH_URL_REDIRECT' ||
       ind.id === 'PHISH_RISKY_URL'
     ) {
       domainMismatchIndicators.push(ind.detail);

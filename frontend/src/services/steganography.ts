@@ -204,7 +204,35 @@ export function validatePngFile(file: File): void {
   }
 }
 
-export async function loadImageFromFile(file: File): Promise<HTMLImageElement> {
+// Canvas contexts are pinned to sRGB, and decoded images are loaded with
+// `colorSpaceConversion: 'none'`. Together these stop the browser's colour
+// management (premultiplied alpha, ICC/gAMA/cHRM profiles, Display-P3 displays)
+// from silently rewriting RGB integers, which is what corrupts the hidden LSBs.
+const CANVAS_CONTEXT_OPTIONS: CanvasRenderingContext2DSettings = {
+  willReadFrequently: true,
+  colorSpace: 'srgb',
+};
+
+type DecodedImageSource = HTMLImageElement | ImageBitmap;
+
+async function decodeImageSource(file: Blob): Promise<DecodedImageSource> {
+  const factory = (
+    globalThis as {
+      createImageBitmap?: (src: ImageBitmapSource, opts?: ImageBitmapOptions) => Promise<ImageBitmap>;
+    }
+  ).createImageBitmap;
+
+  if (typeof factory === 'function') {
+    try {
+      return await factory(file, {
+        colorSpaceConversion: 'none',
+        premultiplyAlpha: 'none',
+      });
+    } catch {
+      // Option set unsupported on this engine — fall through to <img> decoding.
+    }
+  }
+
   const objectUrl = URL.createObjectURL(file);
   try {
     return await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -219,13 +247,68 @@ export async function loadImageFromFile(file: File): Promise<HTMLImageElement> {
   }
 }
 
+function imageDimensions(image: DecodedImageSource): { width: number; height: number } {
+  const element = image as HTMLImageElement;
+  if (typeof element.naturalWidth === 'number' && element.naturalWidth > 0) {
+    return { width: element.naturalWidth, height: element.naturalHeight };
+  }
+  const bitmap = image as ImageBitmap;
+  return { width: bitmap.width, height: bitmap.height };
+}
+
+// Extract `count` bytes from the RGB LSBs of a pixel buffer, using the exact
+// bit order the encoder writes (3 bits per pixel: R, G, B).
+function extractBits(pixels: Uint8ClampedArray, startByte: number, count: number): Uint8Array {
+  const out = new Uint8Array(count);
+  let bitCursor = startByte * 8;
+  for (let i = 0; i < count; i++) {
+    let byteVal = 0;
+    for (let b = 0; b < 8; b++) {
+      const pixelIndex = Math.floor(bitCursor / 3);
+      const channel = bitCursor % 3;
+      const offset = pixelIndex * 4 + channel;
+      if (offset >= pixels.length) {
+        throw new Error('Unexpected end of pixel buffer while extracting hidden payload.');
+      }
+      byteVal = (byteVal << 1) | (pixels[offset] & 1);
+      bitCursor += 1;
+    }
+    out[i] = byteVal;
+  }
+  return out;
+}
+
+// Re-decode an exported PNG through the real extraction path and confirm every
+// embedded bit survived, so a corrupt carrier is never handed back to the user.
+async function verifyEmbeddedPacket(blob: Blob, packet: Uint8Array): Promise<boolean> {
+  try {
+    const image = await decodeImageSource(blob);
+    const { width, height } = imageDimensions(image);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', CANVAS_CONTEXT_OPTIONS);
+    if (!ctx) return false;
+    ctx.drawImage(image, 0, 0);
+    const pixels = ctx.getImageData(0, 0, width, height).data;
+    const recovered = extractBits(pixels, 0, packet.length);
+    for (let i = 0; i < packet.length; i++) {
+      if (recovered[i] !== packet[i]) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function inspectPngDimensions(file: File): Promise<ImageDimensions> {
   validatePngFile(file);
-  const img = await loadImageFromFile(file);
+  const image = await decodeImageSource(file);
+  const { width, height } = imageDimensions(image);
   return {
-    width: img.naturalWidth,
-    height: img.naturalHeight,
-    maxPayloadBytes: calculateMaxPayloadBytes(img.naturalWidth, img.naturalHeight),
+    width,
+    height,
+    maxPayloadBytes: calculateMaxPayloadBytes(width, height),
   };
 }
 
@@ -239,9 +322,8 @@ export async function encodeMessageInPng(
     throw new Error('Enter a secret message to embed.');
   }
 
-  const img = await loadImageFromFile(file);
-  const width = img.naturalWidth;
-  const height = img.naturalHeight;
+  const image = await decodeImageSource(file);
+  const { width, height } = imageDimensions(image);
   const maxPayloadBytes = calculateMaxPayloadBytes(width, height);
 
   const plainBytes = new TextEncoder().encode(secretText);
@@ -259,12 +341,12 @@ export async function encodeMessageInPng(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const ctx = canvas.getContext('2d', CANVAS_CONTEXT_OPTIONS);
   if (!ctx) {
     throw new Error('HTML5 Canvas 2D context is unavailable in this browser.');
   }
 
-  ctx.drawImage(img, 0, 0);
+  ctx.drawImage(image, 0, 0);
   const imageData = ctx.getImageData(0, 0, width, height);
   const pixels = imageData.data;
 
@@ -304,6 +386,16 @@ export async function encodeMessageInPng(
 
   const dataUrl = canvas.toDataURL('image/png');
 
+  // Round-trip integrity gate: re-decode the exported PNG exactly like the
+  // extractor does and confirm every embedded bit survived the canvas export.
+  if (!(await verifyEmbeddedPacket(blob, packet))) {
+    throw new Error(
+      'Round-trip integrity check failed: this browser altered the hidden bits while exporting the PNG ' +
+        '(usually display colour management on a wide-gamut / Display-P3 screen, or a cover PNG carrying an ICC/gAMA colour profile). ' +
+        'Re-save the cover as a plain sRGB PNG (strip its colour profile) or retry on a standard sRGB display.'
+    );
+  }
+
   return {
     blob,
     dataUrl,
@@ -322,9 +414,8 @@ export async function decodeMessageFromPng(
   password?: string
 ): Promise<StegoDecodeResult> {
   validatePngFile(file);
-  const img = await loadImageFromFile(file);
-  const width = img.naturalWidth;
-  const height = img.naturalHeight;
+  const image = await decodeImageSource(file);
+  const { width, height } = imageDimensions(image);
   const maxPayloadBytes = calculateMaxPayloadBytes(width, height);
 
   if (maxPayloadBytes <= 0) {
@@ -334,35 +425,15 @@ export async function decodeMessageFromPng(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const ctx = canvas.getContext('2d', CANVAS_CONTEXT_OPTIONS);
   if (!ctx) {
     throw new Error('HTML5 Canvas 2D context is unavailable in this browser.');
   }
 
-  ctx.drawImage(img, 0, 0);
+  ctx.drawImage(image, 0, 0);
   const pixels = ctx.getImageData(0, 0, width, height).data;
 
-  const readBytes = (startByte: number, count: number): Uint8Array => {
-    const out = new Uint8Array(count);
-    let bitCursor = startByte * 8;
-    for (let i = 0; i < count; i++) {
-      let byteVal = 0;
-      for (let b = 0; b < 8; b++) {
-        const pixelIndex = Math.floor(bitCursor / 3);
-        const channel = bitCursor % 3;
-        const offset = pixelIndex * 4 + channel;
-        if (offset >= pixels.length) {
-          throw new Error('Unexpected end of pixel buffer while extracting hidden payload.');
-        }
-        byteVal = (byteVal << 1) | (pixels[offset] & 1);
-        bitCursor += 1;
-      }
-      out[i] = byteVal;
-    }
-    return out;
-  };
-
-  const header = readBytes(0, HEADER_BYTE_LENGTH);
+  const header = extractBits(pixels, 0, HEADER_BYTE_LENGTH);
   const matchesPlain = MAGIC_PLAIN.every((b, i) => header[i] === b);
   const matchesEncrypted = MAGIC_ENCRYPTED.every((b, i) => header[i] === b);
   const matchesLegacy = LEGACY_MAGIC_BYTES.every((b, i) => header[i] === b);
@@ -382,7 +453,7 @@ export async function decodeMessageFromPng(
     );
   }
 
-  const rawPayloadBytes = readBytes(HEADER_BYTE_LENGTH, payloadLength);
+  const rawPayloadBytes = extractBits(pixels, HEADER_BYTE_LENGTH, payloadLength);
 
   let decodedBytes: Uint8Array;
   if (matchesEncrypted) {

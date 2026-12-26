@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
@@ -68,16 +68,32 @@ ACTIVE_MODULES = [
     },
 ]
 
-SUSPICIOUS_TLDS = {
-    "xyz", "top", "tk", "ml", "ga", "cf", "gq", "zip", "mov", "click",
-    "loan", "work", "support", "club", "icu", "buzz", "cam", "cfd",
-    "sbs", "quest", "rest", "surf", "monster", "fit", "country", "stream",
+# TLDs most frequently observed in phishing / abuse campaigns (highest weight).
+HIGH_ABUSE_TLDS = {
+    "xyz", "top", "zip", "click", "ru", "tk", "ml", "ga", "cf",
+}
+
+# Broader watchlist of low-reputation / high-abuse top-level domains.
+SUSPICIOUS_TLDS = HIGH_ABUSE_TLDS | {
+    "gq", "mov", "loan", "work", "support", "club", "icu", "buzz", "cam",
+    "cfd", "sbs", "quest", "rest", "surf", "monster", "fit", "country",
+    "stream",
 }
 
 DEFAULT_SHORTENERS = {
     "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd",
     "buff.ly", "rb.gy", "cutt.ly", "shorturl.at", "tiny.cc", "rebrand.ly",
     "s.id", "adf.ly",
+}
+
+# Query-parameter names commonly abused to silently forward visitors to an
+# attacker-controlled destination (open-redirect / link-shadowing tricks).
+OPEN_REDIRECT_PARAMS = {
+    "redirect", "redirect_uri", "redirect_url", "redirecturl", "redir",
+    "url", "next", "dest", "destination", "continue", "continueurl",
+    "return", "returnurl", "return_url", "goto", "go", "target", "targeturl",
+    "u", "r", "link", "out", "callback", "checkout_url", "success_url",
+    "fallback", "continue_url",
 }
 
 URL_PHISHING_KEYWORDS = {
@@ -117,7 +133,7 @@ HOMOGLYPH_CHAR_MAP: dict[str, str] = {
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
     "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0458": "j", "\u0455": "s",
     "\u0501": "d", "\u0261": "g", "\u043d": "h", "\u043a": "k", "\u043c": "m",
-    "\u0442": "t", "\u0432": "b",
+    "\u0442": "t", "\u0432": "b", "\u04cf": "l",
     # Greek confusables
     "\u03b1": "a", "\u03b5": "e", "\u03bf": "o", "\u03c1": "p", "\u03b9": "i",
     "\u03bd": "v", "\u03c4": "t", "\u03c5": "u", "\u03c9": "w", "\u03ba": "k",
@@ -427,6 +443,125 @@ def _match_brands_in_text(lower_text: str) -> list[str]:
     return found
 
 
+def _levenshtein(a: str, b: str, max_distance: int = 3) -> int:
+    """Bounded Levenshtein edit distance; returns max_distance + 1 once exceeded."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_distance:
+        return max_distance + 1
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        row_min = curr[0]
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            if curr[j] < row_min:
+                row_min = curr[j]
+        if row_min > max_distance:
+            return max_distance + 1
+        prev = curr
+    return prev[lb]
+
+
+def _detect_typosquat_brands(hostname: str, registered_domain: str) -> list[dict[str, str]]:
+    """Detect edit-distance typosquatting of known brands (e.g. gogle, amzon, microsft)."""
+    if not hostname:
+        return []
+    domain_labels = [lbl for lbl in hostname.split(".") if lbl]
+    candidates: list[str] = []
+    for lbl in domain_labels:
+        candidates.append(lbl)
+        candidates.extend(part for part in lbl.split("-") if part)
+    hits: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for label in candidates:
+        label = label.strip("-")
+        if not label or not label.isascii():
+            continue
+        for brand, official_domains in BRAND_DOMAINS.items():
+            if len(brand) < 5:
+                continue  # short brands handled by exact-token impersonation rules
+            if registered_domain and registered_domain in official_domains:
+                continue
+            if label == brand or brand in label or label in brand:
+                continue  # exact/substring cases handled by brand-impersonation rules
+            threshold = 1 if len(brand) < 6 else 2
+            if _levenshtein(label, brand, threshold) <= threshold and brand not in seen:
+                seen.add(brand)
+                hits.append({"token": label, "brand": brand})
+    return hits
+
+
+_LATIN_LETTER = re.compile(r"[a-z]")
+_NONLATIN_CONFUSABLE = re.compile(r"[\u0400-\u04ff\u0370-\u03ff\u0261\u0501]")
+
+
+def _detect_mixed_script(raw_url: str) -> list[str]:
+    """Detect hostname tokens that mix Latin with Cyrillic/Greek (homograph spoofing)."""
+    host_part = re.sub(r"^[a-zA-Z][a-zA-Z0-9+\-.]*://", "", raw_url.strip())
+    host_part = re.split(r"[/?#]", host_part)[0]
+    host_part = host_part.split("@")[-1]
+    findings: list[str] = []
+    for token in re.split(r"[^A-Za-z\u0400-\u04ff\u0370-\u03ff\u0261\u0501]+", host_part):
+        if not token:
+            continue
+        if _LATIN_LETTER.search(token) and _NONLATIN_CONFUSABLE.search(token):
+            findings.append(token)
+    return findings
+
+
+def _detect_open_redirect(query: str) -> list[str]:
+    """Detect redirect-style query parameters that point to an external destination."""
+    if not query:
+        return []
+    hits: list[str] = []
+    for pair in query.split("&"):
+        if "=" not in pair:
+            continue
+        key, _, value = pair.partition("=")
+        key_l = key.strip().lower()
+        if key_l not in OPEN_REDIRECT_PARAMS:
+            continue
+        decoded = unquote(value.strip())
+        if decoded.startswith("//") or re.search(r"https?://|[a-z0-9\-]+\.[a-z]{2,}", decoded, re.IGNORECASE):
+            hits.append(f"{key_l}={value[:60]}")
+    return hits
+
+
+def _decode_idn_label(label: str) -> str | None:
+    """Decode a Punycode/IDN ('xn--') host label into its Unicode form.
+
+    Returns None when the label is not Punycode or cannot be decoded.
+    """
+    if not label.lower().startswith("xn--"):
+        return None
+    try:
+        return label.encode("ascii").decode("idna")
+    except (UnicodeError, ValueError):
+        return None
+
+
+def _detect_idn_brand_spoof(hostname: str, registered_domain: str) -> dict[str, Any] | None:
+    """Decode Punycode/IDN host labels and flag brand impersonation in the decoded Unicode label.
+
+    Catches lookalikes such as 'xn--pypal-4ve' → 'pаypal' (Cyrillic) that hide a spoofed brand
+    behind an otherwise ASCII-only punycode hostname.
+    """
+    for label in hostname.split("."):
+        decoded = _decode_idn_label(label)
+        if not decoded or decoded == label:
+            continue
+        homoglyphs = _detect_homoglyph_brands(decoded, registered_domain=registered_domain)
+        if homoglyphs:
+            return {"decoded": decoded, "kind": "homoglyph", "hits": homoglyphs}
+        typosquats = _detect_typosquat_brands(decoded, registered_domain)
+        if typosquats:
+            return {"decoded": decoded, "kind": "typosquat", "hits": typosquats}
+    return None
+
+
 def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> dict[str, Any]:
     cleaned = raw_url.strip()
     if not cleaned:
@@ -458,6 +593,8 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
     indicators: list[dict[str, Any]] = []
     recommendations: list[str] = []
     risk_score = 0
+    homograph_attack = False
+    punycode_detected = False
 
     def add_indicator(
         ind_id: str,
@@ -555,26 +692,37 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
         )
         recommendations.append("Treat URLs containing '@' in the host section as high-risk redirection/spoofing attempts.")
 
-    # 3. Suspicious TLD
-    if not is_ip and tld in SUSPICIOUS_TLDS:
-        add_indicator(
-            "URL_SUSPICIOUS_TLD",
-            "High-Abuse Top-Level Domain",
-            "FAIL",
-            "medium",
-            18,
-            f"Top-level domain '.{tld}' is frequently abused in phishing and throwaway campaigns.",
-        )
-        recommendations.append(f"Exercise caution with unexpected login or billing links on '.{tld}' domains.")
-    elif not is_ip and tld:
-        add_indicator(
-            "URL_SUSPICIOUS_TLD",
-            "Top-Level Domain Reputation",
-            "PASS",
-            "info",
-            0,
-            f"TLD '.{tld}' is not on the local high-abuse watchlist.",
-        )
+    # 3. TLD reputation — INFORMATIONAL ONLY.
+    #    The risk score is driven by URL/domain deception techniques (homoglyph/mixed-script,
+    #    punycode, typosquatting, '@', IP hosts, redirects, login lures), never by the TLD itself.
+    if not is_ip and tld:
+        if tld in HIGH_ABUSE_TLDS:
+            add_indicator(
+                "URL_SUSPICIOUS_TLD",
+                "High-Abuse Top-Level Domain (Informational)",
+                "WARNING",
+                "info",
+                0,
+                f"TLD '.{tld}' is frequently abused, but the TLD alone does not raise the score — reported for context only.",
+            )
+        elif tld in SUSPICIOUS_TLDS:
+            add_indicator(
+                "URL_SUSPICIOUS_TLD",
+                "Low-Reputation Top-Level Domain (Informational)",
+                "WARNING",
+                "info",
+                0,
+                f"TLD '.{tld}' is on the local watchlist, but the TLD alone does not raise the score — reported for context only.",
+            )
+        else:
+            add_indicator(
+                "URL_SUSPICIOUS_TLD",
+                "Top-Level Domain Reputation",
+                "PASS",
+                "info",
+                0,
+                f"TLD '.{tld}' is not on the local high-abuse watchlist.",
+            )
 
     # 4. Subdomain depth
     if not is_ip:
@@ -607,6 +755,19 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
                 f"Normal subdomain depth ({subdomain_depth} level{'s' if subdomain_depth != 1 else ''}).",
             )
 
+    # 4b. Excessive hyphenation in the hostname
+    host_hyphen_count = hostname.count("-")
+    if not is_ip and host_hyphen_count >= 3:
+        add_indicator(
+            "URL_HYPHEN_HEAVY",
+            "Excessive Hyphenation in Hostname",
+            "WARNING",
+            "medium",
+            12,
+            f"Hostname contains {host_hyphen_count} hyphens, a pattern frequently seen in lookalike and disposable phishing domains.",
+        )
+        recommendations.append("Treat heavily hyphenated hostnames (e.g. 'secure-login-verify-account') as suspicious.")
+
     # 5. Phishing keywords & brand impersonation
     tokens_host = set(re.findall(r"[a-z0-9]+", hostname))
     tokens_path_query = set(re.findall(r"[a-z0-9]+", f"{path} {query}".lower()))
@@ -617,7 +778,7 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
             "High-Density Phishing Keywords",
             "FAIL",
             "high",
-            18,
+            22,
             f"Found {len(matched_keywords)} credential/urgency keywords in URL: {', '.join(matched_keywords[:6])}.",
         )
         recommendations.append("Navigate directly to the service by typing its official domain instead of clicking embedded account-verification URLs.")
@@ -657,13 +818,14 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
 
     homoglyph_hits = _detect_homoglyph_brands(hostname, registered_domain=registered_domain)
     if homoglyph_hits:
+        homograph_attack = True
         pairs = ", ".join(f"'{h['token']}' → '{h['brand']}'" for h in homoglyph_hits[:4])
         add_indicator(
             "URL_HOMOGLYPH_BRAND",
             "Lookalike / Homoglyph Brand Spoofing",
             "FAIL",
             "critical",
-            30,
+            45,
             f"Hostname contains visual lookalike brand substitution(s): {pairs} on unofficial domain '{registered_domain}'.",
         )
         recommendations.append(
@@ -681,17 +843,62 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
         )
         recommendations.append(f"Domain '{registered_domain}' is not an official {', '.join(impersonated_brands)} domain—do not enter credentials.")
 
+    # 5b. Edit-distance typosquatting of known brands (gogle, amzon, microsft)
+    typosquat_hits = _detect_typosquat_brands(hostname, registered_domain)
+    if typosquat_hits:
+        pairs = ", ".join(f"'{h['token']}' ≈ '{h['brand']}'" for h in typosquat_hits[:4])
+        add_indicator(
+            "URL_TYPOSQUAT",
+            "Typosquatting / Lookalike Domain",
+            "FAIL",
+            "critical",
+            26,
+            f"Registered domain label closely misspells known brand(s): {pairs} on unofficial domain '{registered_domain}'.",
+        )
+        recommendations.append(f"Domain '{registered_domain}' is a misspelling (typosquat) of a known brand — do not enter credentials.")
+
+    # 5c. Mixed-script (Latin + Cyrillic/Greek) homograph host
+    mixed_script_tokens = _detect_mixed_script(cleaned)
+    if mixed_script_tokens:
+        homograph_attack = True
+        add_indicator(
+            "URL_MIXED_SCRIPT",
+            "Mixed-Script Homograph Host",
+            "FAIL",
+            "critical",
+            45,
+            f"Hostname mixes Latin with Cyrillic/Greek characters in token(s): {', '.join(mixed_script_tokens[:3])} — a homograph spoofing technique.",
+        )
+        recommendations.append("Hostname mixes writing systems (Latin + Cyrillic/Greek); treat it as a homograph spoof and do not visit it.")
+
     # 6. Extra structural signals: Punycode, shortener, encoding, length, non-standard port
     if "xn--" in hostname:
+        punycode_detected = True
+        idn_spoof = _detect_idn_brand_spoof(hostname, registered_domain)
+        if idn_spoof:
+            homograph_attack = True
+            pairs = ", ".join(f"'{h['token']}' → '{h['brand']}'" for h in idn_spoof["hits"][:3])
+            punycode_detail = (
+                f"Hostname '{hostname}' uses Punycode (xn--) which decodes to '{idn_spoof['decoded']}', "
+                f"a lookalike of known brand(s): {pairs}."
+            )
+        else:
+            punycode_detail = (
+                f"Hostname '{hostname}' uses Punycode (xn--), which can disguise lookalike international characters."
+            )
         add_indicator(
             "URL_PUNYCODE",
             "Punycode / IDN Homograph Risk",
             "FAIL",
-            "high",
-            22,
-            f"Hostname '{hostname}' uses Punycode (xn--), which can disguise lookalike international characters.",
+            "critical" if idn_spoof else "high",
+            45,
+            punycode_detail,
         )
         recommendations.append("Inspect internationalized (xn--) domains carefully for lookalike character substitution.")
+        if idn_spoof:
+            recommendations.append(
+                f"Punycode host '{hostname}' decodes to '{idn_spoof['decoded']}', which mimics a known brand — do not enter credentials."
+            )
 
     if hostname in shortener_set or registered_domain in shortener_set:
         add_indicator(
@@ -714,6 +921,18 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
             10,
             f"URL contains {len(pct_encoded)} percent-encoded sequences, which may obscure path or redirect parameters.",
         )
+
+    redirect_params = _detect_open_redirect(query)
+    if redirect_params:
+        add_indicator(
+            "URL_OPEN_REDIRECT",
+            "Open-Redirect Parameter",
+            "WARNING",
+            "medium",
+            16,
+            f"URL carries redirect-style parameter(s) pointing to another destination: {', '.join(redirect_params[:3])}.",
+        )
+        recommendations.append("Inspect redirect/next/url parameters — they can silently forward you to an attacker-controlled site.")
 
     if len(cleaned) > 120:
         add_indicator(
@@ -739,6 +958,13 @@ def _evaluate_url(raw_url: str, custom_shorteners: list[str] | None = None) -> d
         recommendations.append("No major structural red flags found; still verify the domain matches your intended destination.")
 
     final_score = max(0, min(100, risk_score))
+    # Guaranteed floor: a detected homograph (mixed-script / homoglyph brand / decoded IDN
+    # brand spoof) must never present as Low. Homograph attacks land in the Critical band;
+    # a bare Punycode (xn--) host is held at the same high floor as mixed-script spoofs.
+    if homograph_attack:
+        final_score = max(final_score, 88)
+    elif punycode_detected:
+        final_score = max(final_score, 85)
     verdict = classify_risk(final_score)
 
     return {
@@ -1005,6 +1231,11 @@ def analyze_phishing(
     flagged_tlds: list[str] = []
     url_keywords_found: set[str] = set()
     url_homoglyphs: list[dict[str, str]] = []
+    url_typosquats: list[dict[str, str]] = []
+    url_mixed_scripts: list[str] = []
+    url_redirects: list[str] = []
+    url_idn_spoof: list[dict[str, Any]] = []
+    url_punycode = False
 
     for cand in candidates:
         if cand["was_malformed"]:
@@ -1038,6 +1269,24 @@ def analyze_phishing(
             for hit in _detect_homoglyph_brands(parsed_info["hostname"], registered_domain=reg_dom):
                 if hit not in url_homoglyphs:
                     url_homoglyphs.append(hit)
+
+            for hit in _detect_typosquat_brands(parsed_info["hostname"], reg_dom):
+                if hit not in url_typosquats:
+                    url_typosquats.append(hit)
+
+            for token in _detect_mixed_script(cand["raw"]):
+                if token not in url_mixed_scripts:
+                    url_mixed_scripts.append(token)
+
+            for param in _detect_open_redirect(parsed_info["query"]):
+                if param not in url_redirects:
+                    url_redirects.append(param)
+
+            if "xn--" in parsed_info["hostname"]:
+                url_punycode = True
+                idn_spoof = _detect_idn_brand_spoof(parsed_info["hostname"], reg_dom)
+                if idn_spoof and idn_spoof not in url_idn_spoof:
+                    url_idn_spoof.append(idn_spoof)
         except HTTPException:
             continue
 
@@ -1055,12 +1304,56 @@ def analyze_phishing(
         unique_tlds = list(dict.fromkeys(flagged_tlds))[:4]
         add_indicator(
             "PHISH_SUSPICIOUS_TLD",
-            "Suspicious Top-Level Domain",
+            "Suspicious Top-Level Domain (Informational)",
+            "info",
+            0,
+            f"Link(s) use frequently-abused TLD(s): {', '.join(unique_tlds)}. The TLD is reported for context only and does not raise the risk score.",
+        )
+
+    if url_typosquats:
+        pairs = ", ".join(f"'{h['token']}' ≈ '{h['brand']}'" for h in url_typosquats[:4])
+        add_indicator(
+            "PHISH_URL_TYPOSQUAT",
+            "Typosquatting / Lookalike Domain",
+            "critical",
+            26,
+            f"Linked domain closely misspells known brand(s): {pairs}.",
+        )
+        recommendations.append("Verify the exact spelling of the domain — it is a lookalike (typosquat) of a trusted brand.")
+
+    if url_mixed_scripts:
+        add_indicator(
+            "PHISH_URL_MIXED_SCRIPT",
+            "Mixed-Script Homograph Link",
+            "critical",
+            45,
+            f"Linked hostname mixes Latin with Cyrillic/Greek characters: {', '.join(url_mixed_scripts[:3])}.",
+        )
+        recommendations.append("Linked hostname mixes writing systems (Latin + Cyrillic/Greek) to spoof a brand — do not click it.")
+
+    if url_idn_spoof:
+        pairs = ", ".join(
+            f"'{h['token']}' → '{h['brand']}'" for spoof in url_idn_spoof for h in spoof["hits"][:3]
+        )
+        decoded_label = url_idn_spoof[0]["decoded"]
+        add_indicator(
+            "PHISH_URL_IDN_SPOOF",
+            "Punycode Domain Impersonating a Brand",
+            "critical",
+            45,
+            f"Linked Punycode (xn--) hostname decodes to '{decoded_label}', a lookalike of known brand(s): {pairs}.",
+        )
+        recommendations.append("The linked Punycode (xn--) domain decodes to a lookalike of a trusted brand — do not click it or enter credentials.")
+
+    if url_redirects:
+        add_indicator(
+            "PHISH_URL_REDIRECT",
+            "Open-Redirect Link",
             "medium",
             16,
-            f"Link uses high-abuse TLD(s): {', '.join(unique_tlds)}.",
+            f"Linked URL carries redirect-style parameter(s) forwarding to another destination: {', '.join(url_redirects[:3])}.",
         )
-        recommendations.append("Exercise extreme caution with login or verification links hosted on .xyz, .top, .zip, or .click domains.")
+        recommendations.append("Beware of redirect/next/url parameters that silently forward you to an attacker-controlled site.")
 
     if url_keywords_found:
         kw_sorted = sorted(url_keywords_found)
@@ -1069,7 +1362,7 @@ def analyze_phishing(
             "PHISH_KEYWORDS",
             "Phishing Keywords in URL",
             "high" if kw_high else "medium",
-            18 if kw_high else 10,
+            22 if kw_high else 10,
             f"Detected sensitive phishing keyword(s) in URL: {', '.join(kw_sorted[:6])}.",
         )
         recommendations.append("Verify the root domain carefully before entering credentials on links containing login, verify, auth, secure, or account keywords.")
@@ -1097,7 +1390,7 @@ def analyze_phishing(
             "PHISH_HOMOGLYPH_BRAND",
             "Lookalike / Homoglyph Brand Impersonation",
             "critical",
-            28,
+            45,
             f"Detected lookalike or homoglyph brand name(s): {pairs}.",
         )
         recommendations.append("Double-check every character of the domain name for lookalike substitutions (e.g., 0→o, 1→l, rn→m).")
@@ -1140,6 +1433,13 @@ def analyze_phishing(
         )
 
     final_score = max(0, min(100, risk_score))
+    # Guaranteed floor: any homograph attack (mixed-script / homoglyph brand / decoded IDN
+    # brand spoof) must land in the Critical band, and a bare Punycode (xn--) host is held at
+    # the same high floor as a mixed-script spoof — never Low.
+    if url_mixed_scripts or homoglyph_hits or url_idn_spoof:
+        final_score = max(final_score, 88)
+    elif url_punycode:
+        final_score = max(final_score, 85)
     verdict = classify_risk(final_score)
 
     if not indicators:

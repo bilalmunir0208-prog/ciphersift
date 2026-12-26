@@ -52,7 +52,7 @@ const KNOWN_BRANDS: Array<{ brand: string; officialDomains: string[]; exactToken
 ];
 
 const RISKY_TLDS = [
-  '.xyz', '.top', '.club', '.work', '.click', '.gq', '.ml', '.tk', '.cf',
+  '.xyz', '.top', '.club', '.work', '.click', '.gq', '.ml', '.tk', '.cf', '.ru',
   '.buzz', '.zip', '.mov', '.support', '.security', '.loan', '.icu', '.cam',
   '.cfd', '.sbs', '.quest', '.rest', '.surf', '.monster', '.fit', '.country',
   '.stream',
@@ -86,7 +86,7 @@ const HOMOGLYPH_CHAR_MAP: Record<string, string> = {
   '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c',
   '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's',
   '\u0501': 'd', '\u0261': 'g', '\u043d': 'h', '\u043a': 'k', '\u043c': 'm',
-  '\u0442': 't', '\u0432': 'b',
+  '\u0442': 't', '\u0432': 'b', '\u04cf': 'l',
   '\u03b1': 'a', '\u03b5': 'e', '\u03bf': 'o', '\u03c1': 'p', '\u03b9': 'i',
   '\u03bd': 'v', '\u03c4': 't', '\u03c5': 'u', '\u03c9': 'w', '\u03ba': 'k',
 };
@@ -221,6 +221,217 @@ function getBaseDomain(hostname: string): string {
   const parts = hostname.toLowerCase().split('.').filter(Boolean);
   if (parts.length <= 2) return hostname.toLowerCase();
   return parts.slice(-2).join('.');
+}
+
+// Brand names used for edit-distance typosquat detection (only brands of length >= 5).
+const TYPOSQUAT_BRANDS = [
+  'paypal', 'microsoft', 'apple', 'icloud', 'google', 'amazon',
+  'netflix', 'chase', 'bankofamerica', 'dropbox', 'linkedin',
+  'stripe', 'github',
+];
+
+// Query-parameter names commonly abused to silently forward visitors (open redirect).
+const OPEN_REDIRECT_PARAMS = new Set([
+  'redirect', 'redirect_uri', 'redirect_url', 'redirecturl', 'redir',
+  'url', 'next', 'dest', 'destination', 'continue', 'continueurl',
+  'return', 'returnurl', 'return_url', 'goto', 'go', 'target', 'targeturl',
+  'u', 'r', 'link', 'out', 'callback', 'checkout_url', 'success_url',
+  'fallback', 'continue_url',
+]);
+
+function levenshtein(a: string, b: string, maxDistance: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDistance) return maxDistance + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i += 1) {
+    const curr: number[] = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDistance) return maxDistance + 1;
+    prev = curr;
+  }
+  return prev[b.length];
+}
+
+function detectTyposquatBrands(hostname: string): Array<{ token: string; brand: string }> {
+  const labels = hostname.split('.').filter(Boolean);
+  const candidates: string[] = [];
+  labels.forEach((lbl) => {
+    candidates.push(lbl);
+    lbl.split('-').forEach((part) => {
+      if (part) candidates.push(part);
+    });
+  });
+  const hits: Array<{ token: string; brand: string }> = [];
+  const seen = new Set<string>();
+  for (const rawLabel of candidates) {
+    const token = rawLabel.replace(/^-+|-+$/g, '');
+    if (!token || /[^\x00-\x7F]/.test(token)) continue;
+    for (const brand of TYPOSQUAT_BRANDS) {
+      if (token === brand || token.includes(brand) || brand.includes(token)) continue;
+      const threshold = brand.length < 6 ? 1 : 2;
+      if (levenshtein(token, brand, threshold) <= threshold && !seen.has(brand)) {
+        seen.add(brand);
+        hits.push({ token, brand });
+      }
+    }
+  }
+  return hits;
+}
+
+function detectMixedScriptInUrl(rawUrl: string): string[] {
+  const hostPart = rawUrl.trim().replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+  const host = hostPart.split(/[/?#]/)[0].split('@').pop() ?? '';
+  const findings: string[] = [];
+  for (const token of host.split(/[^A-Za-z\u0400-\u04ff\u0370-\u03ff\u0261\u0501]+/)) {
+    if (!token) continue;
+    const hasLatin = /[a-z]/i.test(token);
+    const hasNonLatin = /[\u0400-\u04ff\u0370-\u03ff\u0261\u0501]/.test(token);
+    if (hasLatin && hasNonLatin) findings.push(token);
+  }
+  return findings;
+}
+
+function detectOpenRedirect(searchParams: URLSearchParams): string[] {
+  const hits: string[] = [];
+  searchParams.forEach((value, key) => {
+    if (!OPEN_REDIRECT_PARAMS.has(key.toLowerCase())) return;
+    let decoded = value;
+    try {
+      decoded = decodeURIComponent(value);
+    } catch {
+      decoded = value;
+    }
+    if (decoded.startsWith('//') || /https?:\/\/|[a-z0-9-]+\.[a-z]{2,}/i.test(decoded)) {
+      hits.push(`${key.toLowerCase()}=${value.slice(0, 60)}`);
+    }
+  });
+  return hits;
+}
+
+// RFC 3492 Punycode/IDN decoder, used to inspect the decoded form of 'xn--' host labels.
+const PUNYCODE_BASE = 36;
+const PUNYCODE_TMIN = 1;
+const PUNYCODE_TMAX = 26;
+const PUNYCODE_SKEW = 38;
+const PUNYCODE_DAMP = 700;
+const PUNYCODE_INITIAL_BIAS = 72;
+const PUNYCODE_INITIAL_N = 128;
+
+function punycodeAdapt(delta: number, numPoints: number, firstTime: boolean): number {
+  let d = firstTime ? Math.floor(delta / PUNYCODE_DAMP) : delta >> 1;
+  d += Math.floor(d / numPoints);
+  let k = 0;
+  while (d > ((PUNYCODE_BASE - PUNYCODE_TMIN) * PUNYCODE_TMAX) >> 1) {
+    d = Math.floor(d / (PUNYCODE_BASE - PUNYCODE_TMIN));
+    k += PUNYCODE_BASE;
+  }
+  return k + Math.floor(((PUNYCODE_BASE - PUNYCODE_TMIN + 1) * d) / (d + PUNYCODE_SKEW));
+}
+
+function decodePunycodeLabel(label: string): string | null {
+  const input = label.toLowerCase();
+  if (!input.startsWith('xn--')) return null;
+  const encoded = input.slice(4);
+  const output: number[] = [];
+  let n = PUNYCODE_INITIAL_N;
+  let i = 0;
+  let bias = PUNYCODE_INITIAL_BIAS;
+  const basic = encoded.lastIndexOf('-');
+  if (basic > 0) {
+    for (let j = 0; j < basic; j += 1) {
+      const code = encoded.charCodeAt(j);
+      if (code >= 0x80) return null;
+      output.push(code);
+    }
+  }
+  let index = basic > 0 ? basic + 1 : 0;
+  while (index < encoded.length) {
+    const oldi = i;
+    let w = 1;
+    for (let k = PUNYCODE_BASE; ; k += PUNYCODE_BASE) {
+      if (index >= encoded.length) return null;
+      const code = encoded.charCodeAt(index);
+      index += 1;
+      let digit: number;
+      if (code - 48 < 10) digit = code - 22; // '0'-'9' -> 26..35
+      else if (code - 97 < 26) digit = code - 97; // 'a'-'z' -> 0..25
+      else if (code - 65 < 26) digit = code - 65; // 'A'-'Z' -> 0..25
+      else return null;
+      i += digit * w;
+      const t = k <= bias ? PUNYCODE_TMIN : k >= bias + PUNYCODE_TMAX ? PUNYCODE_TMAX : k - bias;
+      if (digit < t) break;
+      w *= PUNYCODE_BASE - t;
+    }
+    const out = output.length + 1;
+    bias = punycodeAdapt(i - oldi, out, oldi === 0);
+    n += Math.floor(i / out);
+    i %= out;
+    output.splice(i, 0, n);
+    i += 1;
+  }
+  try {
+    return String.fromCodePoint(...output);
+  } catch {
+    return null;
+  }
+}
+
+// Confusable fold that exposes brand lookalikes hidden inside a decoded IDN label (e.g. Cyrillic "аpple").
+const IDN_CONFUSABLES: Record<string, string> = {
+  '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c',
+  '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's',
+  '\u0501': 'd', '\u0261': 'g', '\u043d': 'h', '\u043a': 'k', '\u043c': 'm',
+  '\u0442': 't', '\u0432': 'b', '\u04cf': 'l',
+  '\u03b1': 'a', '\u03b5': 'e', '\u03bf': 'o', '\u03c1': 'p', '\u03b9': 'i',
+  '\u03bd': 'v', '\u03c4': 't', '\u03c5': 'u', '\u03c9': 'w', '\u03ba': 'k',
+};
+
+const IDN_DIGIT_FOLD: Record<string, string> = {
+  '0': 'o', '3': 'e', '4': 'a', '5': 's', '6': 'g', '7': 't', '8': 'b', '9': 'g',
+  '@': 'a', '$': 's', '!': 'i',
+};
+
+const IDN_BRANDS = [
+  'paypal', 'microsoft', 'apple', 'icloud', 'google', 'amazon', 'netflix',
+  'chase', 'bankofamerica', 'dropbox', 'linkedin', 'stripe', 'github',
+  'facebook', 'instagram', 'whatsapp', 'dhl', 'fedex', 'meta',
+];
+
+function foldIdnToken(token: string): string {
+  const folded = Array.from(token.toLowerCase())
+    .map((ch) => IDN_CONFUSABLES[ch] ?? ch)
+    .join('');
+  return folded
+    .replace(/rn/g, 'm')
+    .replace(/vv/g, 'w')
+    .replace(/[0-9@$!]/g, (d) => IDN_DIGIT_FOLD[d] ?? d);
+}
+
+function detectIdnBrandSpoof(hostname: string): Array<{ decoded: string; token: string; brand: string }> {
+  const hits: Array<{ decoded: string; token: string; brand: string }> = [];
+  for (const label of hostname.split('.').filter(Boolean)) {
+    const decoded = decodePunycodeLabel(label);
+    if (!decoded || decoded === label) continue;
+    const tokens = foldIdnToken(decoded).split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+    for (const token of tokens) {
+      for (const brand of IDN_BRANDS) {
+        const threshold = brand.length < 6 ? 1 : 2;
+        const lookalike =
+          brand.length >= 5
+            ? token.includes(brand) || levenshtein(token, brand, threshold) <= threshold
+            : token === brand;
+        if (lookalike && !hits.some((h) => h.brand === brand)) {
+          hits.push({ decoded, token, brand });
+        }
+      }
+    }
+  }
+  return hits;
 }
 
 export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
@@ -361,7 +572,7 @@ export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
         });
       }
 
-      // Punycode / IDN homograph indicator
+      // Punycode / IDN homograph indicator + decoded-label brand impersonation check
       if (host.includes('xn--')) {
         domainMismatchIndicators.push(`Punycode / IDN domain detected: ${host}`);
         triggeredRules.push({
@@ -370,22 +581,106 @@ export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
           title: 'Punycode (IDN) hostname detected',
           description: 'Internationalized domain names can be abused for homograph lookalike attacks.',
           severity: 'high',
-          weight: 18,
+          weight: 45,
+          evidence: host,
+        });
+
+        const idnHits = detectIdnBrandSpoof(host);
+        if (idnHits.length > 0) {
+          const pairs = idnHits
+            .slice(0, 3)
+            .map((h) => `"${h.decoded}" → "${h.brand}"`)
+            .join(', ');
+          domainMismatchIndicators.push(`Punycode domain decodes to a brand lookalike: ${pairs}`);
+          triggeredRules.push({
+            id: `PH-URL-IDN-BRAND-${idx + 1}`,
+            category: 'Domain Mismatch',
+            title: 'Punycode domain impersonates a brand',
+            description: `The Punycode hostname decodes to "${idnHits[0].decoded}", a lookalike of brand(s): ${pairs}.`,
+            severity: 'critical',
+            weight: 45,
+            evidence: `${host} → ${idnHits[0].decoded}`,
+          });
+        }
+      }
+
+      // Risky TLD — INFORMATIONAL ONLY (never raises the risk score)
+      const riskyTld = RISKY_TLDS.find((tld) => host.endsWith(tld));
+      if (riskyTld) {
+        domainMismatchIndicators.push(`Frequently-abused TLD (informational): ${riskyTld} (${baseDomain})`);
+        triggeredRules.push({
+          id: `PH-URL-TLD-${idx + 1}`,
+          category: 'Suspicious Link',
+          title: `Frequently-abused TLD (informational) — ${riskyTld}`,
+          description: 'Reported for context only; the TLD alone does not raise the risk score.',
+          severity: 'info',
+          weight: 0,
           evidence: host,
         });
       }
 
-      // Risky TLD
-      const riskyTld = RISKY_TLDS.find((tld) => host.endsWith(tld));
-      if (riskyTld) {
-        domainMismatchIndicators.push(`Suspicious TLD detected: ${riskyTld} (${baseDomain})`);
+      // Mixed-script (Latin + Cyrillic/Greek) homograph hostname
+      const mixedScriptTokens = detectMixedScriptInUrl(cand.raw);
+      if (mixedScriptTokens.length > 0) {
+        const tokens = mixedScriptTokens.slice(0, 3).join(', ');
+        domainMismatchIndicators.push(`Mixed-script homograph hostname: ${tokens}`);
         triggeredRules.push({
-          id: `PH-URL-TLD-${idx + 1}`,
-          category: 'Suspicious Link',
-          title: `High-abuse TLD detected (${riskyTld})`,
-          description: 'Low-cost or frequently abused top-level domains warrant heightened scrutiny.',
+          id: `PH-URL-MIXED-SCRIPT-${idx + 1}`,
+          category: 'Domain Mismatch',
+          title: 'Mixed-script (homograph) hostname',
+          description: `Hostname mixes Latin with Cyrillic/Greek characters (${tokens}) to visually spoof a trusted name.`,
+          severity: 'critical',
+          weight: 45,
+          evidence: tokens,
+        });
+      }
+
+      // Edit-distance typosquatting of known brands
+      const typosquatHits = detectTyposquatBrands(host);
+      if (typosquatHits.length > 0) {
+        const pairs = typosquatHits
+          .slice(0, 4)
+          .map((h) => `"${h.token}" ≈ "${h.brand}"`)
+          .join(', ');
+        domainMismatchIndicators.push(`Typosquat / lookalike domain: ${pairs}`);
+        triggeredRules.push({
+          id: `PH-URL-TYPOSQUAT-${idx + 1}`,
+          category: 'Domain Mismatch',
+          title: 'Typosquatting / lookalike domain',
+          description: `Registered domain closely misspells known brand(s): ${pairs}.`,
+          severity: 'critical',
+          weight: 26,
+          evidence: pairs,
+        });
+      }
+
+      // Open-redirect query parameters
+      const redirectParams = detectOpenRedirect(parsed.searchParams);
+      if (redirectParams.length > 0) {
+        const params = redirectParams.slice(0, 3).join(', ');
+        domainMismatchIndicators.push(`Open-redirect parameter(s): ${params}`);
+        triggeredRules.push({
+          id: `PH-URL-REDIRECT-${idx + 1}`,
+          category: 'Deceptive URL',
+          title: 'Open-redirect parameter',
+          description: `URL carries redirect-style parameter(s) that forward visitors to another destination: ${params}.`,
           severity: 'medium',
           weight: 16,
+          evidence: params,
+        });
+      }
+
+      // Excessive hyphenation in hostname
+      const hostHyphenCount = (host.match(/-/g) ?? []).length;
+      if (hostHyphenCount >= 3) {
+        domainMismatchIndicators.push(`Excessive hyphenation in hostname: ${host}`);
+        triggeredRules.push({
+          id: `PH-URL-HYPHEN-${idx + 1}`,
+          category: 'Suspicious Link',
+          title: 'Excessive hyphenation in hostname',
+          description: 'Heavily hyphenated hostnames are frequently used in lookalike or disposable phishing domains.',
+          severity: 'medium',
+          weight: 12,
           evidence: host,
         });
       }
@@ -406,7 +701,7 @@ export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
           title: 'Lookalike / homoglyph brand spoofing',
           description: `Hostname disguises a known brand using character substitution (${pairs}).`,
           severity: 'critical',
-          weight: 28,
+          weight: 45,
           evidence: `${host} (${pairs})`,
         });
       }
@@ -427,7 +722,7 @@ export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
           title: 'Phishing keywords in URL',
           description: 'URL contains sensitive credential, verification, or account-action keywords.',
           severity: matchedUrlKeywords.length >= 2 ? 'high' : 'medium',
-          weight: matchedUrlKeywords.length >= 2 ? 18 : 10,
+          weight: matchedUrlKeywords.length >= 2 ? 22 : 10,
           evidence: matchedUrlKeywords.slice(0, 6).join(', '),
         });
       }
@@ -497,7 +792,7 @@ export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
       title: 'Lookalike / homoglyph brand name in text',
       description: `Input contains disguised brand name(s) using character substitution (${pairs}).`,
       severity: 'high',
-      weight: 26,
+      weight: 40,
       evidence: pairs,
     });
   }
@@ -505,7 +800,22 @@ export function analyzePhishingInput(rawInput: string): PhishingAnalysisResult {
   // Deduplicate rules by id
   const uniqueRules = Array.from(new Map(triggeredRules.map((r) => [r.id, r])).values());
   const rawScore = uniqueRules.reduce((acc, r) => acc + r.weight, 0);
-  const riskScore = Math.min(100, rawScore);
+  let riskScore = Math.min(100, rawScore);
+  // Guaranteed floor: a detected homograph attack (mixed-script / homoglyph brand / Punycode
+  // domain that decodes to a brand lookalike) must land in the Critical band, and a bare
+  // Punycode (xn--) host is held at the same high floor as a mixed-script spoof — never Low.
+  const hasHomograph = uniqueRules.some(
+    (r) =>
+      r.id.startsWith('PH-URL-MIXED-SCRIPT') ||
+      r.id.startsWith('PH-HOMOGLYPH') ||
+      r.id.startsWith('PH-URL-IDN-BRAND')
+  );
+  const hasPunycode = uniqueRules.some((r) => r.id.startsWith('PH-URL-IDN'));
+  if (hasHomograph) {
+    riskScore = Math.max(riskScore, 88);
+  } else if (hasPunycode) {
+    riskScore = Math.max(riskScore, 85);
+  }
   const classification = classifyRiskScore(riskScore);
 
   const summary =
